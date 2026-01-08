@@ -1,0 +1,162 @@
+# docker-compose.prod.yml
+version: '3.8'
+
+services:
+  # Main Database dengan multiple schemas
+  land_main_db:
+    image: postgres:15-with-postgis
+    container_name: land_main_db
+    environment:
+      POSTGRES_DB: blockchain_land_system
+      POSTGRES_USER: land_admin
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=en_US.UTF-8"
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - land_data:/var/lib/postgresql/data
+      - ./database/init-scripts/01-init-schemas.sql:/docker-entrypoint-initdb.d/01-init-schemas.sql
+      - ./database/init-scripts/02-master-data.sql:/docker-entrypoint-initdb.d/02-master-data.sql
+      - ./database/backups:/backups
+    ports:
+      - "5432:5432"
+    networks:
+      - land_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U land_admin -d blockchain_land_system"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          cpus: '2.0'
+        reservations:
+          memory: 2G
+          cpus: '1.0'
+    restart: unless-stopped
+
+  # Blockchain Node Database (TimescaleDB untuk analytics)
+  blockchain_db:
+    image: timescale/timescaledb:latest-pg15
+    container_name: blockchain_db
+    environment:
+      POSTGRES_DB: blockchain_data
+      POSTGRES_USER: blockchain_user
+      POSTGRES_PASSWORD: ${BLOCKCHAIN_DB_PASSWORD}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - blockchain_data:/var/lib/postgresql/data
+      - ./database/init-scripts/03-blockchain-schema.sql:/docker-entrypoint-initdb.d/03-blockchain-schema.sql
+    networks:
+      - land_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U blockchain_user -d blockchain_data"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: '1.0'
+    restart: unless-stopped
+
+  # Redis untuk caching dan session storage
+  redis_cache:
+    image: redis:7-alpine
+    container_name: redis_cache
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+      - ./database/redis/redis.conf:/etc/redis/redis.conf
+    networks:
+      - land_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: '0.5'
+    restart: unless-stopped
+
+  # PGAdmin untuk database management (opsional)
+  # pgadmin:
+  #   image: dpage/pgadmin4
+  #   container_name: pgadmin
+  #   environment:
+  #     PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL}
+  #     PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD}
+  #   volumes:
+  #     - pgadmin_data:/var/lib/pgadmin
+  #     - ./database/pgadmin/servers.json:/pgadmin4/servers.json
+  #   ports:
+  #     - "8080:80"
+  #   networks:
+  #     - land_network
+  #   deploy:
+  #     resources:
+  #       limits:
+  #         memory: 1G
+  #         cpus: '0.5'
+  #   restart: unless-stopped
+  #   profiles: ["tools"]
+
+  # Backup service (opsional)
+  database_backup:
+    image: postgres:15-alpine
+    container_name: db_backup
+    volumes:
+      - ./database/backups:/backups
+      - ./database/backup-scripts:/scripts
+    networks:
+      - land_network
+    command: |
+      sh -c "
+        echo '0 2 * * * /scripts/backup.sh' | crontab - &&
+        crond -f"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: '0.3'
+    restart: unless-stopped
+    profiles: ["tools"]
+
+volumes:
+  land_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/database/data/land_main
+  blockchain_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/database/data/blockchain
+  redis_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/database/data/redis
+  pgadmin_data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${PWD}/database/data/pgadmin
+
+networks:
+  land_network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
